@@ -12,6 +12,18 @@ import Infra
 @Observable
 final class TestingStore {
 
+    /// One store for the app. The Testing view is destroyed whenever the
+    /// sidebar selection changes, so a view-owned store would orphan its
+    /// running VM and lose results.
+    static let shared = TestingStore()
+
+    /// Checklist edits not yet written to disk.
+    private(set) var hasUnsavedEdits = false
+
+    /// Set when the checklist file exists but couldn't be read, so a save
+    /// can't replace the team's history with an empty list.
+    private var checklistLoadFailed = false
+
     enum Phase: Equatable {
         case idle
         case validating(packageName: String)
@@ -134,8 +146,8 @@ final class TestingStore {
 
     init() {
         // The willTerminate observer is intentionally never removed —
-        // the store lives for the app's lifetime and the notification
-        // fires once at the very end. Storing the observer would just
+        // the shared store lives for the app's lifetime and the
+        // notification fires once at the very end. Storing the observer would just
         // create a deinit/MainActor-isolation knot to untangle.
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -191,7 +203,8 @@ final class TestingStore {
         // Surface entries whose package was removed.
         for (name, entry) in byName where !seen.contains(name) {
             var marker = entry
-            if marker.status != .fail {
+            if marker.status != .fail,
+               marker.notes?.contains("[package no longer in repo]") != true {
                 marker.notes = (marker.notes ?? "") + " [package no longer in repo]"
             }
             next.append(marker)
@@ -272,11 +285,21 @@ final class TestingStore {
     }
 
     func load(repository: MunkiRepository, service: any TestingService) async {
+        if loadedRepoURL != repository.rootURL {
+            selectedEntryID = nil
+            resultsByEntry = [:]
+            bulkSummary = nil
+        } else if hasUnsavedEdits {
+            return  // Returning to the pane must not discard them.
+        }
+        hasUnsavedEdits = false
+        checklistLoadFailed = false
         do {
             checklist = try await service.loadChecklist(in: repository)
             loadedRepoURL = repository.rootURL
             errorMessage = nil
         } catch {
+            checklistLoadFailed = true
             errorMessage = "Couldn't load checklist: \(error.localizedDescription)"
             checklist = .empty
             loadedRepoURL = repository.rootURL
@@ -284,8 +307,13 @@ final class TestingStore {
     }
 
     func save(repository: MunkiRepository, service: any TestingService) async {
+        guard !checklistLoadFailed else {
+            errorMessage = "Not saved: the existing checklist couldn't be read. Fix or move .munkistudio/testing-checklist.json, then reopen the repository."
+            return
+        }
         do {
             try await service.saveChecklist(checklist, in: repository)
+            hasUnsavedEdits = false
             errorMessage = nil
         } catch {
             errorMessage = "Couldn't save checklist: \(error.localizedDescription)"
@@ -423,6 +451,8 @@ final class TestingStore {
                 environment: environment,
                 into: &combined
             )
+            // Stopped part-way: don't record a partial run as a verdict.
+            if Task.isCancelled { return }
         } else if let environmentError {
             combined.steps.append(
                 TestingStepResult(
@@ -469,6 +499,7 @@ final class TestingStore {
             entry.tester = tester
         }
         checklist.items[index] = entry
+        hasUnsavedEdits = true
     }
 
     private func runEnvSteps(
@@ -517,6 +548,7 @@ final class TestingStore {
             return
         }
 
+        if Task.isCancelled { return }
         validationStage = "Install"
         let install = await services.testing.validateInstall(
             record,
@@ -526,10 +558,11 @@ final class TestingStore {
         result.steps.append(install)
         if let entryID { resultsByEntry[entryID] = result }
 
-        // Only proceed to the installs[] / uninstall checks if the
-        // install step succeeded — otherwise we'd be testing against
-        // a half-installed guest.
-        if install.success {
+        // Only proceed to the installs[] / uninstall checks if something
+        // was actually installed. A skipped install (`.info` / `.warning`)
+        // followed by uninstall would remove software this run never put
+        // there.
+        if install.success, install.severity == .success, !Task.isCancelled {
             validationStage = "Check installs[]"
             let installs = await services.testing.validateInstallsArray(
                 record,
@@ -537,6 +570,7 @@ final class TestingStore {
             )
             result.steps.append(installs)
             if let entryID { resultsByEntry[entryID] = result }
+            if Task.isCancelled { return }
 
             validationStage = "Uninstall"
             let uninstall = await services.testing.validateUninstall(
@@ -681,6 +715,7 @@ final class TestingStore {
         entry.tester = tester.isEmpty ? entry.tester : tester
         entry.testedAt = Date()
         checklist.items[index] = entry
+        hasUnsavedEdits = true
     }
 
     /// Pick the next `.untested` entry after the current selection (or

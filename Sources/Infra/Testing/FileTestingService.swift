@@ -314,6 +314,17 @@ public struct FileTestingService: TestingService {
             )
         }
 
+        guard !relative.split(separator: "/").contains("..") else {
+            return TestingStepResult(
+                kind: .install,
+                title: "Install",
+                success: false,
+                severity: .error,
+                messages: ["Refusing installer_item_location containing '..': \(relative)"],
+                duration: Date().timeIntervalSince(started)
+            )
+        }
+
         let localURL = repository.pkgsURL.appending(path: relative)
         guard FileManager.default.fileExists(atPath: localURL.path) else {
             return TestingStepResult(
@@ -486,9 +497,11 @@ public struct FileTestingService: TestingService {
         for app in apps {
             let src = "\(mountPoint)/\(app)"
             let dst = "/Applications/\(app)"
+            // `ditto`, not `cp -R`: on a reused VM the app may already
+            // exist, and `cp -R` would nest the new copy inside it.
             let cp = try await environment.runCommand(
                 "/usr/bin/sudo",
-                arguments: ["/bin/cp", "-R", src, dst]
+                arguments: ["/usr/bin/ditto", src, dst]
             )
             if cp.success {
                 messages.append("Copied \(app) to /Applications/.")
@@ -518,10 +531,14 @@ public struct FileTestingService: TestingService {
             return
         }
         for item in items {
+            guard let target = copyTarget(for: item) else {
+                severity = .error
+                messages.append(unsafeItemMessage(item))
+                continue
+            }
             let src = "\(mountPoint)/\(item.sourceItem)"
-            let destPath = item.destinationPath ?? "/Applications"
-            let destItem = item.destinationItem ?? URL(fileURLWithPath: item.sourceItem).lastPathComponent
-            let dst = "\(destPath)/\(destItem)"
+            let destPath = target.directory
+            let dst = target.path
 
             // mkdir -p the destination parent so /usr/local/bin etc. land
             // even when the guest doesn't already have them.
@@ -531,7 +548,7 @@ public struct FileTestingService: TestingService {
             )
             let cp = try await environment.runCommand(
                 "/usr/bin/sudo",
-                arguments: ["/bin/cp", "-R", src, dst]
+                arguments: ["/usr/bin/ditto", src, dst]
             )
             if cp.success {
                 messages.append("Copied \(item.sourceItem) to \(dst).")
@@ -817,9 +834,11 @@ public struct FileTestingService: TestingService {
 
         do {
             try await Self.writeRemoteScript(body, toGuestPath: guestScript, via: environment)
+            // Run the script itself so its shebang picks the interpreter,
+            // as Munki does; `sh` is only the fallback without one.
             let result = try await environment.runCommand(
                 "/usr/bin/sudo",
-                arguments: ["/bin/sh", guestScript]
+                arguments: body.hasPrefix("#!") ? [guestScript] : ["/bin/sh", guestScript]
             )
             messages.append("uninstall_script exited \(result.exitCode).")
             let tail = Self.tail(of: result.stdout, lines: 6)
@@ -923,9 +942,11 @@ public struct FileTestingService: TestingService {
         var severity: TestingStepResult.Severity = .success
 
         for item in items {
-            let destPath = item.destinationPath ?? "/Applications"
-            let destItem = item.destinationItem ?? URL(fileURLWithPath: item.sourceItem).lastPathComponent
-            let target = "\(destPath)/\(destItem)"
+            guard let target = Self.copyTarget(for: item)?.path else {
+                messages.append(Self.unsafeItemMessage(item))
+                severity = max(severity, .error)
+                continue
+            }
             do {
                 let result = try await environment.runCommand(
                     "/usr/bin/sudo",
@@ -955,6 +976,42 @@ public struct FileTestingService: TestingService {
     }
 
     // MARK: - Helpers
+
+    /// Directories a pkginfo must never be able to name as the thing to
+    /// overwrite or `rm -rf`. Top-level directories are refused by depth.
+    private static let protectedTargets: Set<String> = [
+        "/Applications/Utilities", "/Library/Application Support", "/Library/Extensions",
+        "/Library/Frameworks", "/Library/LaunchAgents", "/Library/LaunchDaemons",
+        "/Library/Preferences", "/Library/PrivilegedHelperTools", "/System/Library",
+        "/private/etc", "/private/var", "/usr/local", "/usr/local/bin", "/usr/local/lib",
+    ]
+
+    /// Where an `items_to_copy[]` entry lands, or `nil` when the entry
+    /// could reach outside its destination or name a system directory.
+    static func copyTarget(for item: ItemToCopy) -> (directory: String, path: String)? {
+        let source = item.sourceItem
+        let destPath = item.destinationPath ?? "/Applications"
+        let destItem = item.destinationItem ?? (source as NSString).lastPathComponent
+        let directoryParts = destPath.split(separator: "/").filter { $0 != "." }
+        guard !source.isEmpty,
+              !source.split(separator: "/").contains(".."),
+              destPath.hasPrefix("/"),
+              !directoryParts.isEmpty,
+              !directoryParts.contains(".."),
+              !["", ".", "..", "/"].contains(destItem),
+              !destItem.contains("/")
+        else { return nil }
+        let directory = "/" + directoryParts.joined(separator: "/")
+        let path = "\(directory)/\(destItem)"
+        guard !protectedTargets.contains(where: { $0.caseInsensitiveCompare(path) == .orderedSame })
+        else { return nil }
+        return (directory, path)
+    }
+
+    private static func unsafeItemMessage(_ item: ItemToCopy) -> String {
+        "Refusing unsafe items_to_copy entry: source '\(item.sourceItem)', destination "
+            + "'\(item.destinationPath ?? "/Applications")' / '\(item.destinationItem ?? "")'."
+    }
 
     /// Drop a script body into the guest via a temp file on the host
     /// (most env backends only know how to copy files, not stream

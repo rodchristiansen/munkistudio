@@ -10,6 +10,11 @@ public struct TartDetector: Sendable {
 
     /// Absolute path to the `tart` binary on PATH, or `nil` if not found.
     public func locate() async -> String? {
+        // Apps launched from Finder don't get Homebrew on `PATH`.
+        let candidates = ["/opt/homebrew/bin/tart", "/usr/local/bin/tart"]
+        if let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            return path
+        }
         let result = try? await HostTestEnvironment.run(
             command: "/usr/bin/env",
             arguments: ["which", "tart"]

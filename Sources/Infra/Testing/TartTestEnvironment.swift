@@ -69,11 +69,13 @@ public actor TartTestEnvironment: TestEnvironment {
             "run",
             cloneName,
             "--no-graphics",
-            "--dir=\(shareTag):\(stagingDirURL.path)"
+            // Read-only: nothing installed in the guest may write
+            // back to the host.
+            "--dir=\(shareTag):\(stagingDirURL.path):ro"
         ]
-        let null = Pipe()
-        process.standardOutput = null
-        process.standardError = null
+        // An undrained pipe would stall `tart run` once it filled.
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
@@ -102,11 +104,12 @@ public actor TartTestEnvironment: TestEnvironment {
         try fm.copyItem(at: localURL, to: stagedURL)
 
         // Move the file from the shared mount to its requested guest
-        // path. `cp -f` overwrites any prior copy from a previous run.
+        // path. `ditto` overwrites a prior copy and also handles bundle
+        // packages, which are directories.
         let mountPath = "/Volumes/My Shared Files/\(shareTag)/\(basename)"
         let result = try await runTartExec(
-            command: "/bin/cp",
-            arguments: ["-f", mountPath, toGuestPath]
+            command: "/usr/bin/ditto",
+            arguments: [mountPath, toGuestPath]
         )
         if result.exitCode != 0 {
             throw TestEnvironmentError("Failed to stage \(basename) at \(toGuestPath): \(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
@@ -121,7 +124,7 @@ public actor TartTestEnvironment: TestEnvironment {
     }
 
     public func teardown() async {
-        _ = try? await HostTestEnvironment.run(command: tartPath, arguments: ["stop", cloneName])
+        _ = try? await HostTestEnvironment.run(command: tartPath, arguments: ["stop", "--timeout", "2", cloneName])
         if let runProcess, runProcess.isRunning {
             runProcess.terminate()
         }

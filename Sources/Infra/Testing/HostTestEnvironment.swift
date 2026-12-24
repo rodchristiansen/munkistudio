@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Core
 
 /// `TestEnvironment` that runs against the host Mac directly. Opt-in
@@ -35,32 +36,43 @@ public actor HostTestEnvironment: TestEnvironment {
 
     static func run(command: String, arguments: [String]) async throws -> CommandResult {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CommandResult, any Error>) in
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: command)
-            task.arguments = arguments
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            task.standardOutput = outPipe
-            task.standardError = errPipe
-            // `terminationHandler` fires on a background dispatch queue
-            // when the child exits — no blocking `waitUntilExit()` on
-            // the calling thread, which previously meant a long-running
-            // shell-out (Tart pull, Tart run) would freeze the UI.
-            task.terminationHandler = { proc in
-                let outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-                let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            // Off the caller's thread: a long shell-out (`tart pull`) must
+            // not freeze the UI or park a cooperative-pool thread.
+            DispatchQueue.global().async {
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: command)
+                task.arguments = arguments
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                task.standardInput = FileHandle.nullDevice
+                task.standardOutput = outPipe
+                task.standardError = errPipe
+                do {
+                    try task.run()
+                } catch {
+                    continuation.resume(throwing: TestEnvironmentError("Failed to run \(command): \(error.localizedDescription)"))
+                    return
+                }
+                // Drain both pipes while the child runs. Reading only after
+                // exit deadlocks once a child fills the pipe buffer.
+                let errData = Mutex(Data())
+                let group = DispatchGroup()
+                group.enter()
+                DispatchQueue.global().async {
+                    let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    errData.withLock { $0 = data }
+                    group.leave()
+                }
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                group.wait()
+                task.waitUntilExit()
                 continuation.resume(
                     returning: CommandResult(
-                        exitCode: proc.terminationStatus,
+                        exitCode: task.terminationStatus,
                         stdout: String(decoding: outData, as: UTF8.self),
-                        stderr: String(decoding: errData, as: UTF8.self)
+                        stderr: String(decoding: errData.withLock { $0 }, as: UTF8.self)
                     )
                 )
-            }
-            do {
-                try task.run()
-            } catch {
-                continuation.resume(throwing: TestEnvironmentError("Failed to run \(command): \(error.localizedDescription)"))
             }
         }
     }

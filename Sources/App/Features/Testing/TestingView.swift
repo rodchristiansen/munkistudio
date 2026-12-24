@@ -9,7 +9,7 @@ import Core
 struct TestingView: View {
     @Environment(RepositoryStore.self) private var store
     @Environment(AppSettings.self) private var settings
-    @State private var localStore = TestingStore()
+    @State private var localStore = TestingStore.shared
 
     var body: some View {
         Group {

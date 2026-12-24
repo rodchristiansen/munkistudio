@@ -124,8 +124,46 @@ struct FileTestingServiceTests {
         let markdown = try String(contentsOf: mdURL, encoding: .utf8)
         #expect(markdown.contains("Widget"))
         #expect(markdown.contains("Gizmo"))
-        #expect(markdown.contains("✅ pass"))
-        #expect(markdown.contains("⚪ untested"))
+        #expect(markdown.contains("| pass |"))
+        #expect(markdown.contains("| untested |"))
+    }
+
+    // MARK: - Destructive-step guards
+
+    @Test("items_to_copy destinations that could reach system directories are refused", arguments: [
+        ItemToCopy(sourceItem: "A.app", destinationItem: ""),
+        ItemToCopy(sourceItem: "A.app", destinationItem: ".."),
+        ItemToCopy(sourceItem: "A.app", destinationItem: "x/y"),
+        ItemToCopy(sourceItem: "", destinationPath: "/Applications"),
+        ItemToCopy(sourceItem: "../A.app"),
+        ItemToCopy(sourceItem: "Applications", destinationPath: "/"),
+        ItemToCopy(sourceItem: "A.app", destinationPath: "Applications"),
+        ItemToCopy(sourceItem: "A.app", destinationPath: "/Applications/../Library"),
+        ItemToCopy(sourceItem: "Application Support", destinationPath: "/Library"),
+        ItemToCopy(sourceItem: "bin", destinationPath: "/usr/local/"),
+    ])
+    func unsafeCopyTargets(_ item: ItemToCopy) {
+        #expect(FileTestingService.copyTarget(for: item) == nil)
+    }
+
+    @Test("ordinary items_to_copy destinations are accepted")
+    func safeCopyTargets() {
+        #expect(FileTestingService.copyTarget(for: ItemToCopy(sourceItem: "A.app"))?.path
+            == "/Applications/A.app")
+        #expect(FileTestingService.copyTarget(
+            for: ItemToCopy(sourceItem: "bin/tool", destinationPath: "/usr/local/bin/")
+        )?.path == "/usr/local/bin/tool")
+    }
+
+    @Test("a command that fills both pipes completes", .timeLimit(.minutes(1)))
+    func largeOutputDoesNotDeadlock() async throws {
+        let result = try await HostTestEnvironment().runCommand(
+            "/bin/sh",
+            arguments: ["-c", "head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2"]
+        )
+        #expect(result.exitCode == 0)
+        #expect(result.stdout.utf8.count == 1_000_000)
+        #expect(result.stderr.utf8.count == 1_000_000)
     }
 
     // MARK: - Helpers
