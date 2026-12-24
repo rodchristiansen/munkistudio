@@ -334,6 +334,8 @@ public final class MunkipkgRunner: MunkipkgService {
     /// there would leave time to swap it before `installer` reads it. This
     /// copies it into a folder only root can open, then requires both a
     /// notarized Developer ID signature and the expected team on that copy.
+    /// The signature checks stand on their own, because `spctl` accepts
+    /// anything on a Mac where Gatekeeper is turned off.
     static func verifiedInstallCommand(
         package: String,
         teamID: String,
@@ -343,10 +345,14 @@ public final class MunkipkgRunner: MunkipkgService {
         return "d=$(/usr/bin/mktemp -d /private/tmp/munkistudio.XXXXXXXX) || exit 1; "
             + "trap '/bin/rm -rf \"$d\"' EXIT; "
             + "/bin/cp \(source) \"$d/package.pkg\" || exit 1; "
-            + "if ! /usr/sbin/spctl --assess --type install \"$d/package.pkg\" >/dev/null 2>&1 "
-            + "|| ! /usr/sbin/pkgutil --check-signature \"$d/package.pkg\" "
-            + "| /usr/bin/grep -Eq '^ +1\\. Developer ID Installer: .* \\(\(teamID)\\)$'; "
-            + "then exit \(untrustedPackageStatus); fi; "
+            + "sig=$(/usr/sbin/pkgutil --check-signature \"$d/package.pkg\") || exit \(untrustedPackageStatus); "
+            + "printf '%s\\n' \"$sig\" | /usr/bin/grep -Eq "
+            + "'^ +Status: signed by a developer certificate issued by Apple for distribution$' "
+            + "|| exit \(untrustedPackageStatus); "
+            + "printf '%s\\n' \"$sig\" | /usr/bin/grep -Eq "
+            + "'^ +1\\. Developer ID Installer: .* \\(\(teamID)\\)$' || exit \(untrustedPackageStatus); "
+            + "/usr/sbin/spctl --assess --type install \"$d/package.pkg\" >/dev/null 2>&1 "
+            + "|| exit \(untrustedPackageStatus); "
             + "\(installer) -pkg \"$d/package.pkg\" -target /"
     }
 
