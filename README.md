@@ -9,7 +9,7 @@ QA workflows.
 
 ## Status
 
-Pre-alpha — scaffold in place; see `/Users/rod/.claude/plans/this-brand-new-git-dapper-shell.md`
+Pre-alpha — scaffold in place
 for the design plan.
 
 ## Architecture
