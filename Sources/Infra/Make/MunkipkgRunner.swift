@@ -305,10 +305,6 @@ public final class MunkipkgRunner: MunkipkgService {
             .appending(path: "swiftpkg-\(UUID().uuidString).pkg")
         try FileManager.default.moveItem(at: downloaded, to: staged)
         defer { try? FileManager.default.removeItem(at: staged) }
-        _ = try? await ProcessRunner.run(
-            URL(fileURLWithPath: "/usr/bin/xattr"),
-            arguments: ["-d", "com.apple.quarantine", staged.path]
-        )
         try await runInstaller(package: staged)
     }
 
@@ -326,9 +322,43 @@ public final class MunkipkgRunner: MunkipkgService {
         }
     }
 
+    /// Team ID on swiftpkg's Developer ID Installer certificate.
+    static let swiftpkgTeamID = "DPXY7JLK67"
+
+    /// Exit status of `verifiedInstallCommand` when the package is refused.
+    static let untrustedPackageStatus = 65
+
+    /// The command run as root to install a downloaded package.
+    ///
+    /// The download sits in a folder the user can write to, so checking it
+    /// there would leave time to swap it before `installer` reads it. This
+    /// copies it into a folder only root can open, then requires both a
+    /// notarized Developer ID signature and the expected team on that copy.
+    /// The signature checks stand on their own, because `spctl` accepts
+    /// anything on a Mac where Gatekeeper is turned off.
+    static func verifiedInstallCommand(
+        package: String,
+        teamID: String,
+        installer: String = "/usr/sbin/installer"
+    ) -> String {
+        let source = "'" + package.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return "d=$(/usr/bin/mktemp -d /private/tmp/munkistudio.XXXXXXXX) || exit 1; "
+            + "trap '/bin/rm -rf \"$d\"' EXIT; "
+            + "/bin/cp \(source) \"$d/package.pkg\" || exit 1; "
+            + "sig=$(/usr/sbin/pkgutil --check-signature \"$d/package.pkg\") || exit \(untrustedPackageStatus); "
+            + "printf '%s\\n' \"$sig\" | /usr/bin/grep -Eq "
+            + "'^ +Status: signed by a developer certificate issued by Apple for distribution$' "
+            + "|| exit \(untrustedPackageStatus); "
+            + "printf '%s\\n' \"$sig\" | /usr/bin/grep -Eq "
+            + "'^ +1\\. Developer ID Installer: .* \\(\(teamID)\\)$' || exit \(untrustedPackageStatus); "
+            + "/usr/sbin/spctl --assess --type install \"$d/package.pkg\" >/dev/null 2>&1 "
+            + "|| exit \(untrustedPackageStatus); "
+            + "\(installer) -pkg \"$d/package.pkg\" -target /"
+    }
+
     /// Install a `.pkg` system-wide, prompting for administrator rights.
     private func runInstaller(package: URL) async throws {
-        let shell = "/usr/sbin/installer -pkg \"\(package.path)\" -target /"
+        let shell = Self.verifiedInstallCommand(package: package.path, teamID: Self.swiftpkgTeamID)
         let escaped = shell
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -341,6 +371,12 @@ public final class MunkipkgRunner: MunkipkgService {
             let detail = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             if detail.contains("User canceled") || detail.contains("-128") {
                 throw MunkipkgError("Installation cancelled.")
+            }
+            // `do shell script` reports the exit status in parentheses.
+            if detail.hasSuffix("(\(Self.untrustedPackageStatus))") {
+                throw MunkipkgError(
+                    "The downloaded swiftpkg package is not signed by its developer, so it was not installed."
+                )
             }
             throw MunkipkgError(detail.isEmpty ? "Installation failed." : detail)
         }
