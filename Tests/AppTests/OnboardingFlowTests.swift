@@ -32,7 +32,8 @@ struct OnboardingFlowTests {
             iconImporter: IconImporterRunner(),
             repoClean: RepoCleanRunner(),
             repoCleanHistory: RepoCleanHistoryStore(),
-            promoter: FilePromoterService(packages: packages)
+            promoter: FilePromoterService(packages: packages),
+            testing: FileTestingService()
         )
         return RepositoryStore(services: services, defaults: defaults)
     }
