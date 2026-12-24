@@ -3,7 +3,7 @@ import Testing
 import Core
 @testable import Infra
 
-@Suite("Packaging tool resolution and release assets")
+@Suite("Packaging tool resolution and release assets", .serialized)
 struct PackagingToolResolutionTests {
     /// `MunkipkgRunner` reads the executable override from standard
     /// defaults, so each test sets and clears that one key.
@@ -148,5 +148,29 @@ struct PackagingToolResolutionTests {
     func matchesFutureVersions() {
         let release = Self.release(["swiftpkg-1.10.0-cli.pkg"])
         #expect(MunkipkgRunner.swiftpkgCLIAsset(in: release)?.name == "swiftpkg-1.10.0-cli.pkg")
+    }
+
+    /// Runs the real command, as the current user and with `echo` in place
+    /// of `installer`, against a package nobody signed.
+    @Test("an unsigned package is refused before installer runs")
+    func unsignedPackageIsRefused() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "it's \(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let package = folder.appending(path: "swiftpkg-test-cli.pkg")
+        let built = try await ProcessRunner.run(
+            URL(fileURLWithPath: "/usr/bin/pkgbuild"),
+            arguments: ["--nopayload", "--identifier", "test.unsigned", package.path]
+        )
+        #expect(built.exitCode == 0)
+
+        let output = try await ProcessRunner.run(
+            URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", MunkipkgRunner.verifiedInstallCommand(
+                package: package.path, teamID: MunkipkgRunner.swiftpkgTeamID, installer: "/bin/echo ran"
+            )]
+        )
+        #expect(Int(output.exitCode) == MunkipkgRunner.untrustedPackageStatus)
+        #expect(!output.stdout.contains("ran"))
     }
 }
