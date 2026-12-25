@@ -89,7 +89,7 @@ final class AppSettings {
 
     /// Show the Testing tab. Off by default — opt-in from Settings →
     /// Features. Phase A surface is schema validation + a repo-local
-    /// checklist; Phase C adds ephemeral install testing in Tart VMs.
+    /// checklist; it can also install on this Mac.
     var enableTestingTab: Bool {
         didSet { defaults.set(enableTestingTab, forKey: Key.enableTestingTab) }
     }
@@ -100,26 +100,10 @@ final class AppSettings {
         didSet { defaults.set(testerName, forKey: Key.testerName) }
     }
 
-    /// Backend the Testing pane uses for install steps. `.none` skips
-    /// all install steps; `.host` runs against the admin's Mac (smoke
-    /// testing only); `.tart` spins up an ephemeral macOS guest per run.
-    var testingEnvironmentRaw: String {
-        didSet { defaults.set(testingEnvironmentRaw, forKey: Key.testingEnvironmentRaw) }
-    }
-
-    /// Tart base image used as the source for ephemeral clones — either
-    /// a local VM name (`tart list`) or a remote ref
-    /// (`ghcr.io/cirruslabs/macos-sequoia-base:latest`).
-    var tartBaseImage: String {
-        didSet { defaults.set(tartBaseImage, forKey: Key.tartBaseImage) }
-    }
-
-    /// Set the first time MunkiStudio sees Tart installed and promotes
-    /// the install environment from "none" to "tart" automatically. The
-    /// flag exists so a user who deliberately switches back to "none"
-    /// later won't keep getting flipped again on every Tart probe.
-    var testingEnvironmentAutoFlipped: Bool {
-        didSet { defaults.set(testingEnvironmentAutoFlipped, forKey: Key.testingEnvironmentAutoFlipped) }
+    /// Whether Validate also installs and uninstalls the package on this
+    /// Mac. Off by default; each run is confirmed first.
+    var testingInstallsOnThisMac: Bool {
+        didSet { defaults.set(testingInstallsOnThisMac, forKey: Key.testingInstallsOnThisMac) }
     }
 
     let defaults: UserDefaults
@@ -152,12 +136,8 @@ final class AppSettings {
             defaults.bool(forKey: Key.enableTestingTab)
         self.testerName =
             defaults.string(forKey: Key.testerName) ?? ""
-        self.testingEnvironmentRaw =
-            defaults.string(forKey: Key.testingEnvironmentRaw) ?? "none"
-        self.tartBaseImage =
-            defaults.string(forKey: Key.tartBaseImage) ?? ""
-        self.testingEnvironmentAutoFlipped =
-            defaults.bool(forKey: Key.testingEnvironmentAutoFlipped)
+        self.testingInstallsOnThisMac =
+            defaults.bool(forKey: Key.testingInstallsOnThisMac)
     }
 
     /// Forget every stored preference and return to the values a fresh
@@ -179,9 +159,7 @@ final class AppSettings {
         profilesDirectoryPath = ""
         enableTestingTab = false
         testerName = ""
-        testingEnvironmentRaw = "none"
-        tartBaseImage = ""
-        testingEnvironmentAutoFlipped = false
+        testingInstallsOnThisMac = false
     }
 
     /// Every defaults key this type owns. Kept next to ``Key`` so a new
@@ -201,9 +179,7 @@ final class AppSettings {
         Key.profilesDirectoryPath,
         Key.enableTestingTab,
         Key.testerName,
-        Key.testingEnvironmentRaw,
-        Key.tartBaseImage,
-        Key.testingEnvironmentAutoFlipped,
+        Key.testingInstallsOnThisMac,
     ]
 
     private enum Key {
@@ -220,8 +196,6 @@ final class AppSettings {
         static let profilesDirectoryPath = "MunkiStudio.settings.profilesDirectoryPath"
         static let enableTestingTab = "MunkiStudio.settings.enableTestingTab"
         static let testerName = "MunkiStudio.settings.testerName"
-        static let testingEnvironmentRaw = "MunkiStudio.settings.testingEnvironment"
-        static let tartBaseImage = "MunkiStudio.settings.tartBaseImage"
-        static let testingEnvironmentAutoFlipped = "MunkiStudio.settings.testingEnvironmentAutoFlipped"
+        static let testingInstallsOnThisMac = "MunkiStudio.settings.testingInstallsOnThisMac"
     }
 }

@@ -100,138 +100,20 @@ private struct ProfilesSettingsView: View {
 private struct TestingSettingsView: View {
     @Environment(AppSettings.self) private var settings
 
-    @State private var tartStatus: TartStatus = .checking
-    @State private var refreshingTart = false
-    @State private var copiedInstallCommand = false
-    @State private var isPullingImage = false
-    @State private var pullErrorMessage: String?
-    @State private var pullSuccessMessage: String?
-
-    private static let installCommand = "brew install cirruslabs/cli/tart"
-    private static let recommendedBaseImage = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
-
-    enum TartStatus: Equatable {
-        case checking
-        case missing
-        case present(version: String, path: String)
-
-        var isPresent: Bool {
-            if case .present = self { return true }
-            return false
-        }
-    }
-
     var body: some View {
         @Bindable var settings = settings
         Form {
             Section {
-            Toggle("Enable Testing tab", isOn: $settings.enableTestingTab)
-            TextField("Your name", text: $settings.testerName,
-                      prompt: Text("Attributed to checklist updates"))
-                .disabled(!settings.enableTestingTab)
-
-            Picker("Install environment", selection: $settings.testingEnvironmentRaw) {
-                Text("None (skip install steps)").tag("none")
-                Text("Host Mac (smoke test only)").tag("host")
-                Text("Tart (ephemeral macOS VM)").tag("tart")
-            }
-            .disabled(!settings.enableTestingTab)
-
-            TextField("Tart base image", text: $settings.tartBaseImage,
-                      prompt: Text(Self.recommendedBaseImage))
-                .disabled(!settings.enableTestingTab || settings.testingEnvironmentRaw != "tart")
-
-            // Image setup helpers — appear once Tart is installed so a
-            // first-time user can fill in the recommended image and
-            // kick off the pull without leaving the Settings pane.
-            if tartStatus.isPresent && settings.testingEnvironmentRaw == "tart" {
-                LabeledContent("Image setup") {
-                    HStack(spacing: 8) {
-                        Button("Use recommended") {
-                            settings.tartBaseImage = Self.recommendedBaseImage
-                        }
-                        .controlSize(.small)
-                        .disabled(settings.tartBaseImage == Self.recommendedBaseImage)
-
-                        if isPullingImage {
-                            ProgressView().controlSize(.small)
-                            Text("Pulling image — this may take several minutes")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Button("Pull image") { Task { await pullBaseImage() } }
-                                .controlSize(.small)
-                                .buttonStyle(.borderedProminent)
-                                .disabled(settings.tartBaseImage.trimmingCharacters(in: .whitespaces).isEmpty)
-                        }
-                        Spacer()
-                    }
-                }
-                if let pullSuccessMessage {
-                    LabeledContent("Last pull") {
-                        Label(pullSuccessMessage, systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                            .font(.caption)
-                    }
-                }
-                if let pullErrorMessage {
-                    LabeledContent("Pull error") {
-                        Text(pullErrorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-
-            LabeledContent("Tart status") {
-                HStack(spacing: 6) {
-                    Spacer(minLength: 0)
-                    switch tartStatus {
-                    case .checking:
-                        ProgressView().controlSize(.small)
-                        Text("Checking…").foregroundStyle(.secondary)
-                    case .missing:
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Not installed").foregroundStyle(.orange)
-                    case .present(let version, _):
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                        Text(version).foregroundStyle(.green)
-                    }
-                    if refreshingTart {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Button("Refresh") { Task { await refreshTartStatus() } }
-                            .buttonStyle(.borderless)
-                            .controlSize(.small)
-                    }
-                }
-            }
-
-            if case .missing = tartStatus {
-                LabeledContent("Install") {
-                    HStack(spacing: 6) {
-                        Text(Self.installCommand)
-                            .font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
-                        Button(action: copyInstallCommand) {
-                            Image(systemName: copiedInstallCommand ? "checkmark" : "doc.on.doc")
-                        }
-                        .buttonStyle(.borderless)
-                        .help(copiedInstallCommand ? "Copied" : "Copy to clipboard")
-                        Spacer()
-                        Link("GitHub Releases",
-                             destination: URL(string: "https://github.com/cirruslabs/tart/releases")!)
-                            .font(.caption)
-                    }
-                }
-            }
+                Toggle("Enable Testing tab", isOn: $settings.enableTestingTab)
+                TextField("Your name", text: $settings.testerName,
+                          prompt: Text("Attributed to checklist updates"))
+                    .disabled(!settings.enableTestingTab)
+                Toggle("Install and uninstall on this Mac", isOn: $settings.testingInstallsOnThisMac)
+                    .disabled(!settings.enableTestingTab)
             } header: {
                 Text("Testing")
             } footer: {
-                Text("Phase A/B: pkginfo schema validation, script lint, optional build via munkipkg, build-artifact check, and a repo-local checklist persisted to .munkistudio/testing-checklist.json. Phase C uses Tart to clone an ephemeral macOS guest per install test — Apple's licensing caps macOS guests at 2 concurrent per host.")
+                Text("Validate checks the pkginfo and its installer. With installing on, it also installs the package on this Mac, verifies installs[] and runs the uninstall. It lists what will change and asks before each run. Validate all never installs.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -239,73 +121,6 @@ private struct TestingSettingsView: View {
         .formStyle(.grouped)
         .scenePadding()
         .frame(minHeight: SettingsView.paneMinHeight)
-        .task { await refreshTartStatus() }
-    }
-
-    @MainActor
-    private func refreshTartStatus() async {
-        refreshingTart = true
-        defer { refreshingTart = false }
-        let detector = TartDetector()
-        if let path = await detector.locate() {
-            let version = await detector.version() ?? "installed"
-            tartStatus = .present(version: version, path: path)
-            // One-time promotion: when Tart shows up and the env is
-            // still at the default "none", flip to "tart" so the user
-            // doesn't have to. We don't repeat this — if they switch
-            // back to "none" later it stays sticky.
-            if !settings.testingEnvironmentAutoFlipped,
-               settings.testingEnvironmentRaw == "none" {
-                settings.testingEnvironmentRaw = "tart"
-                settings.testingEnvironmentAutoFlipped = true
-            }
-        } else {
-            tartStatus = .missing
-        }
-    }
-
-    /// Pull the configured Tart base image. Runs on a detached task so
-    /// the multi-GB transfer doesn't block the Settings UI.
-    @MainActor
-    private func pullBaseImage() async {
-        let image = settings.tartBaseImage.trimmingCharacters(in: .whitespaces)
-        guard !image.isEmpty else { return }
-        isPullingImage = true
-        pullErrorMessage = nil
-        pullSuccessMessage = nil
-        defer { isPullingImage = false }
-
-        let result: CommandResult? = await Task.detached {
-            try? await TartDetector().pullImage(image)
-        }.value
-
-        guard let result else {
-            pullErrorMessage = "Tart not found on PATH."
-            return
-        }
-        if result.success {
-            pullSuccessMessage = "Pulled \(image)."
-        } else {
-            let tail = result.stderr
-                .split(separator: "\n", omittingEmptySubsequences: true)
-                .last
-                .map(String.init)
-                ?? "tart pull exited \(result.exitCode)"
-            pullErrorMessage = tail
-        }
-    }
-
-    /// Drop the install command on the pasteboard and flash a checkmark
-    /// in the copy button for two seconds. Sidesteps the Automation
-    /// permission dance that scripting Terminal.app would need.
-    private func copyInstallCommand() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(Self.installCommand, forType: .string)
-        copiedInstallCommand = true
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2))
-            copiedInstallCommand = false
-        }
     }
 }
 

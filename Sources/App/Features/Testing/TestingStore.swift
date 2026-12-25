@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import Observation
 import Core
@@ -14,7 +13,7 @@ final class TestingStore {
 
     /// One store for the app. The Testing view is destroyed whenever the
     /// sidebar selection changes, so a view-owned store would orphan its
-    /// running VM and lose results.
+    /// run in flight and lose results.
     static let shared = TestingStore()
 
     /// Checklist edits not yet written to disk.
@@ -125,40 +124,6 @@ final class TestingStore {
     /// Pending autofix proposal awaiting user confirmation. Set by
     /// ``prepareAutofix(for:)``; cleared when the sheet dismisses.
     var pendingAutofix: AutofixProposal?
-
-    /// Persistent install environment kept alive across Validate runs in
-    /// a single app session. First Validate spins it up, subsequent
-    /// Validates skip the 15-20 s clone+boot. The Refresh VM button
-    /// forces a teardown so the next run starts fresh.
-    private var cachedEnvironment: (any TestEnvironment)?
-    /// Identity of the cached environment — `"backend|baseImage"`. When
-    /// the user changes either in Settings, this stops matching and the
-    /// old env is torn down before a new one is built.
-    private var cachedEnvironmentSignature: String?
-
-    /// True while the cached env is being torn down by Refresh VM, so
-    /// the toolbar can render a spinner.
-    var environmentBusy: Bool = false
-
-    /// User-visible label for the cached env (`displayName` or `nil` if
-    /// none cached). Drives a status line in the Testing pane.
-    var environmentDisplayName: String?
-
-    init() {
-        // The willTerminate observer is intentionally never removed —
-        // the shared store lives for the app's lifetime and the
-        // notification fires once at the very end. Storing the observer would just
-        // create a deinit/MainActor-isolation knot to untangle.
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.synchronousTeardown()
-            }
-        }
-    }
 
     var selectedEntry: ChecklistEntry? {
         guard let selectedEntryID else { return nil }
@@ -320,65 +285,6 @@ final class TestingStore {
         }
     }
 
-    // MARK: - Persistent install environment
-
-    /// Return the cached environment if its signature matches `configuration`;
-    /// otherwise tear down the prior one (if any) and build a fresh one.
-    /// Returns `nil` when the backend is `.none`.
-    func environment(
-        for configuration: TestEnvironmentFactory.Configuration
-    ) async throws -> (any TestEnvironment)? {
-        let signature = "\(configuration.backend)|\(configuration.tartBaseImage)"
-        if let env = cachedEnvironment, cachedEnvironmentSignature == signature {
-            return env
-        }
-        if let env = cachedEnvironment {
-            await env.teardown()
-            cachedEnvironment = nil
-            cachedEnvironmentSignature = nil
-            environmentDisplayName = nil
-        }
-        let env = try await TestEnvironmentFactory.make(configuration: configuration)
-        cachedEnvironment = env
-        cachedEnvironmentSignature = env == nil ? nil : signature
-        environmentDisplayName = env?.displayName
-        return env
-    }
-
-    /// Tear down the cached env and clear the cache. The next Validate
-    /// will lazy-prepare a fresh environment.
-    func refreshEnvironment() async {
-        guard cachedEnvironment != nil else { return }
-        environmentBusy = true
-        defer { environmentBusy = false }
-        if let env = cachedEnvironment {
-            await env.teardown()
-        }
-        cachedEnvironment = nil
-        cachedEnvironmentSignature = nil
-        environmentDisplayName = nil
-    }
-
-    /// True when a cached environment is alive — drives the toolbar's
-    /// Refresh-VM affordance.
-    var hasCachedEnvironment: Bool { cachedEnvironment != nil }
-
-    /// Best-effort synchronous teardown for `NSApplication.willTerminate`.
-    /// `tart stop` + `tart delete` ordinarily run async; here we block
-    /// briefly so a clean Cmd-Q doesn't leave the VM stopped-but-present.
-    private func synchronousTeardown() {
-        guard let env = cachedEnvironment else { return }
-        cachedEnvironment = nil
-        cachedEnvironmentSignature = nil
-        environmentDisplayName = nil
-        let semaphore = DispatchSemaphore(value: 0)
-        Task.detached {
-            await env.teardown()
-            semaphore.signal()
-        }
-        _ = semaphore.wait(timeout: .now() + 5)
-    }
-
     // MARK: - Run a validation
 
     func validate(
@@ -388,7 +294,6 @@ final class TestingStore {
         services: AppServices,
         munkipkgProjectsFolder: URL?,
         environment: (any TestEnvironment)?,
-        environmentError: String? = nil,
         tester: String
     ) async {
         guard let record = snapshot.pkginfos.first(where: { $0.pkginfo.name == entry.packageName }) else {
@@ -439,12 +344,10 @@ final class TestingStore {
         resultsByEntry[entry.id] = combined
         if Task.isCancelled { return }
 
-        // Phase C: env-driven install / installs[] / uninstall steps.
-        // When env construction failed (no base image, Tart missing, …)
-        // we add a single info step explaining the skip so the timeline
-        // still tells the whole story.
+        // Install, installs[] and uninstall steps, only for a run the user
+        // confirmed.
         if let environment {
-            await runEnvSteps(
+            await runInstallSteps(
                 record: record,
                 repository: repository,
                 services: services,
@@ -453,16 +356,6 @@ final class TestingStore {
             )
             // Stopped part-way: don't record a partial run as a verdict.
             if Task.isCancelled { return }
-        } else if let environmentError {
-            combined.steps.append(
-                TestingStepResult(
-                    kind: .install,
-                    title: "Install environment",
-                    success: true,
-                    severity: .info,
-                    messages: ["Skipped: \(environmentError)"]
-                )
-            )
         }
 
         combined.finishedAt = Date()
@@ -502,7 +395,7 @@ final class TestingStore {
         hasUnsavedEdits = true
     }
 
-    private func runEnvSteps(
+    private func runInstallSteps(
         record: PkginfoRecord,
         repository: MunkiRepository,
         services: AppServices,
@@ -511,44 +404,6 @@ final class TestingStore {
     ) async {
         let entryID = checklist.items.first(where: { $0.packageName == result.packageName })?.id
 
-        // Prepare the env. A failure here is itself a step result —
-        // we don't throw past the run loop. `prepare()` is idempotent
-        // on the Tart actor, so a cached-and-already-prepared env reports
-        // a near-zero duration here instead of re-cloning.
-        validationStage = "Preparing \(environment.displayName)"
-        let prepareStart = Date()
-        do {
-            try await environment.prepare()
-            result.steps.append(
-                TestingStepResult(
-                    kind: .install,
-                    title: "Environment ready",
-                    success: true,
-                    severity: .info,
-                    messages: ["Prepared \(environment.displayName)."],
-                    duration: Date().timeIntervalSince(prepareStart)
-                )
-            )
-            if let entryID { resultsByEntry[entryID] = result }
-        } catch {
-            result.steps.append(
-                TestingStepResult(
-                    kind: .install,
-                    title: "Environment ready",
-                    success: false,
-                    severity: .error,
-                    messages: ["prepare() failed: \(error.localizedDescription)"],
-                    duration: Date().timeIntervalSince(prepareStart)
-                )
-            )
-            if let entryID { resultsByEntry[entryID] = result }
-            // A failed prepare() leaves the cached env in a bad state —
-            // drop it so the next Validate (or Refresh VM) starts clean.
-            await refreshEnvironment()
-            return
-        }
-
-        if Task.isCancelled { return }
         validationStage = "Install"
         let install = await services.testing.validateInstall(
             record,
@@ -580,10 +435,6 @@ final class TestingStore {
             result.steps.append(uninstall)
             if let entryID { resultsByEntry[entryID] = result }
         }
-
-        // Persistent-VM model: do NOT tear down here. The cached env is
-        // reused for the next Validate, and the Refresh VM toolbar
-        // button + app-quit hook are responsible for cleanup.
     }
 
     private static func findMunkipkgProject(

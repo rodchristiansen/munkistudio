@@ -4,8 +4,8 @@ import Foundation
 ///
 /// Phase A scope: static validation (schema + script smells) and a
 /// repo-local checklist (`<repo>/.munkistudio/testing-checklist.json`)
-/// that round-trips with the team. Later phases add build, install, and
-/// uninstall steps backed by an ephemeral macOS VM.
+/// that round-trips with the team. Build, install and uninstall steps follow;
+/// install and uninstall run on this Mac.
 ///
 /// Concrete implementation lives in Infra (`FileTestingService`). Keep
 /// the protocol Munki-agnostic — the Cimian/Windows side has its own
@@ -44,27 +44,30 @@ public protocol TestingService: Sendable {
         in repository: MunkiRepository
     ) async -> TestingStepResult
 
-    /// Phase C.3: install the package inside `environment`. Copies the
-    /// artifact under `repository.pkgsURL` into the guest and runs
-    /// `installer(8)`; captures exit status + the tail of the log.
+    /// What installing `record` would do to this Mac, for the confirmation
+    /// shown before a run. `nil` when the run would install nothing.
+    func localInstallPlan(
+        for record: PkginfoRecord,
+        in repository: MunkiRepository
+    ) -> LocalInstallPlan?
+
+    /// Install the package in `environment`: `installer(8)` for a package,
+    /// a copy for a disk image. Captures exit status and the tail of the log.
     func validateInstall(
         _ record: PkginfoRecord,
         in repository: MunkiRepository,
         environment: any TestEnvironment
     ) async -> TestingStepResult
 
-    /// Phase C.3: walk the pkginfo's `installs[]` array inside the
-    /// guest, asserting each path / bundle is present after the
-    /// install step.
+    /// Walk the pkginfo's `installs[]` array, asserting each path or bundle
+    /// is present after the install step.
     func validateInstallsArray(
         _ record: PkginfoRecord,
         environment: any TestEnvironment
     ) async -> TestingStepResult
 
-    /// Phase C.3: run the configured uninstall path inside the guest.
-    /// v1 understands `uninstall_method: uninstall_script` (and
-    /// implicit `uninstall_script` presence); other methods report
-    /// "not implemented" until they're added.
+    /// Run the configured uninstall path: `uninstall_script`,
+    /// `removepackages` or `remove_copied_items`.
     func validateUninstall(
         _ record: PkginfoRecord,
         environment: any TestEnvironment
@@ -86,6 +89,44 @@ public protocol TestingService: Sendable {
     /// also write a Markdown view next to the canonical JSON so the file
     /// reviews well in PR diffs.
     func saveChecklist(_ store: ChecklistStore, in repository: MunkiRepository) async throws
+}
+
+// MARK: - Local install plan
+
+/// What one run installs on and removes from this Mac.
+public struct LocalInstallPlan: Sendable, Hashable {
+    public var packageName: String
+    public var version: String?
+    public var installs: [String]
+    public var removes: [String]
+
+    public init(packageName: String, version: String?, installs: [String], removes: [String]) {
+        self.packageName = packageName
+        self.version = version
+        self.installs = installs
+        self.removes = removes
+    }
+
+    /// Package name and version, as shown to the user.
+    public var title: String {
+        [packageName, version].compactMap { $0 }.joined(separator: " ")
+    }
+
+    /// The confirmation's message: what is installed, then what is removed.
+    public var message: String {
+        let removed = removes.isEmpty
+            ? ["Nothing. \(packageName) stays installed."]
+            : removes
+        return (["Installs:"] + Self.capped(installs)
+            + ["", "Then removes:"] + Self.capped(removed)
+            + ["", "This changes this Mac, including any copy of \(packageName) already on it. macOS asks for an administrator password."])
+            .joined(separator: "\n")
+    }
+
+    private static func capped(_ lines: [String], limit: Int = 6) -> [String] {
+        guard lines.count > limit else { return lines }
+        return Array(lines.prefix(limit)) + ["and \(lines.count - limit) more"]
+    }
 }
 
 // MARK: - Autofix
@@ -168,9 +209,9 @@ public struct TestingStepResult: Sendable, Hashable, Identifiable, Codable {
         case scriptLint      // pre/postinstall script smells
         case build           // munkipkg --build (Phase B.1)
         case buildArtifact   // .pkg present + signed (Phase B.2)
-        case install         // ephemeral install (Phase C)
-        case installsCheck   // walk installs[] inside guest (Phase C)
-        case uninstall       // uninstall test (Phase C)
+        case install         // install on this Mac
+        case installsCheck   // walk installs[] on this Mac
+        case uninstall       // uninstall test
     }
 
     public enum Severity: Int, Sendable, Hashable, Codable, Comparable {

@@ -37,7 +37,7 @@ Tests/     # CoreTests, InfraTests
   hooks, signing, SSH-agent and Keychain credentials all work.
 - **Testing tab** — adapted from Cimian's `quality/` system. Per-package
   schema check, script lint, optional `munkipkg` build + artifact validation,
-  ephemeral install testing in a Tart macOS VM (install / `installs[]` /
+  optional install testing on your own Mac, confirmed before each run (install / `installs[]` /
   uninstall), and a repo-local checklist that round-trips between
   `.munkistudio/testing-checklist.json` and a Markdown view for PR review.
   Enable under **Settings → Features → Testing**. See `docs/testing-tab.md`.

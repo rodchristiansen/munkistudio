@@ -1,5 +1,6 @@
 import SwiftUI
 import Core
+import Infra
 
 /// Full-width pane for the Testing section.
 ///
@@ -10,6 +11,16 @@ struct TestingView: View {
     @Environment(RepositoryStore.self) private var store
     @Environment(AppSettings.self) private var settings
     @State private var localStore = TestingStore.shared
+    @State private var pendingInstall: PendingInstall?
+
+    /// A run waiting for the user to confirm what it does to this Mac. It
+    /// keeps the snapshot the plan was read from, so the run matches it.
+    private struct PendingInstall {
+        var entry: ChecklistEntry
+        var repository: MunkiRepository
+        var snapshot: RepositorySnapshot
+        var plan: LocalInstallPlan
+    }
 
     var body: some View {
         Group {
@@ -42,7 +53,8 @@ struct TestingView: View {
                             Button {
                                 Task { await runSelected() }
                             } label: {
-                                Label("Validate", systemImage: "checkmark.seal")
+                                Label(settings.testingInstallsOnThisMac && localStore.source == .pkgsinfo ? "Validate\u{2026}" : "Validate",
+                                      systemImage: "checkmark.seal")
                             }
                             .labelStyle(.titleAndIcon)
                             .disabled(validateButtonDisabled)
@@ -85,27 +97,6 @@ struct TestingView: View {
                             .disabled(localStore.checklist.items.isEmpty)
                         }
                     }
-                    // Refresh the persistent Tart VM. Only useful when a
-                    // VM is already cached — the next Validate auto-
-                    // prepares a fresh one. While the teardown is in
-                    // flight the button shows a spinner.
-                    ToolbarItemGroup {
-                        Button {
-                            Task { await localStore.refreshEnvironment() }
-                        } label: {
-                            if localStore.environmentBusy {
-                                HStack(spacing: 4) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Refreshing VM\u{2026}")
-                                }
-                            } else {
-                                Label("Refresh VM", systemImage: "arrow.clockwise")
-                            }
-                        }
-                        .labelStyle(.titleAndIcon)
-                        .disabled(!localStore.hasCachedEnvironment || localStore.environmentBusy || localStore.isValidatingSingle || localStore.isBulkValidating)
-                        .help(localStore.environmentDisplayName.map { "Tear down \($0). The next Validate will spin up a fresh VM." } ?? "No VM cached — the next Validate will create one.")
-                    }
                     // Export: write the checklist (JSON + Markdown) so the
                     // team can review it in PRs.
                     ToolbarItemGroup {
@@ -132,6 +123,24 @@ struct TestingView: View {
                             onCancel: { localStore.cancelAutofix() }
                         )
                     }
+                }
+                .alert(
+                    pendingInstall.map { "Install \($0.plan.title) on this Mac?" } ?? "",
+                    isPresented: Binding(
+                        get: { pendingInstall != nil },
+                        set: { if !$0 { pendingInstall = nil } }
+                    ),
+                    presenting: pendingInstall
+                ) { pending in
+                    Button("Install on This Mac", role: .destructive) {
+                        Task { await run(pending.entry, in: pending.repository, snapshot: pending.snapshot, installing: true) }
+                    }
+                    Button("Check Without Installing") {
+                        Task { await run(pending.entry, in: pending.repository, snapshot: pending.snapshot, installing: false) }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: { pending in
+                    Text(pending.plan.message)
                 }
                 .task(id: repository.rootURL.path) {
                     await localStore.load(repository: repository, service: store.services.testing)
@@ -202,26 +211,34 @@ struct TestingView: View {
     private func runSelectedPkginfo() async {
         guard let entry = localStore.selectedEntry,
               let repository = store.repository else { return }
-        let configuration = TestEnvironmentFactory.Configuration(settings: settings)
-        let environment: (any TestEnvironment)?
-        var environmentError: String?
-        do {
-            environment = try await localStore.environment(for: configuration)
-        } catch {
-            environment = nil
-            environmentError = error.localizedDescription
+        let snapshot = store.snapshot
+        if settings.testingInstallsOnThisMac,
+           let record = snapshot.pkginfos.first(where: { $0.pkginfo.name == entry.packageName }),
+           let plan = store.services.testing.localInstallPlan(for: record, in: repository) {
+            pendingInstall = PendingInstall(
+                entry: entry, repository: repository, snapshot: snapshot, plan: plan
+            )
+            return
         }
+        await run(entry, in: repository, snapshot: snapshot, installing: false)
+    }
+
+    private func run(
+        _ entry: ChecklistEntry,
+        in repository: MunkiRepository,
+        snapshot: RepositorySnapshot,
+        installing: Bool
+    ) async {
         let tester = effectiveTester
         let folder = munkipkgProjectsFolderURL
         let task = Task { @MainActor in
             await localStore.validate(
                 entry: entry,
-                snapshot: store.snapshot,
+                snapshot: snapshot,
                 repository: repository,
                 services: store.services,
                 munkipkgProjectsFolder: folder,
-                environment: environment,
-                environmentError: environmentError,
+                environment: installing ? HostTestEnvironment() : nil,
                 tester: tester
             )
         }

@@ -1,49 +1,18 @@
 import Foundation
 
-/// An isolated runtime the Testing pane can install a Munki package
-/// into. Phase C uses this to run a `.pkg` against a clean ephemeral
-/// macOS guest via Tart; future phases can add other backends (a CI
-/// runner, a remote Mac, etc.) behind the same surface.
-///
-/// Lifecycle: `prepare()` brings the environment up, `copyFile` /
-/// `runCommand` operate on it, `teardown()` tears it down. Implementations
-/// should be safe to `teardown()` even after a failed `prepare()`.
+/// Where the Testing pane installs a Munki package. The only shipping
+/// implementation is this Mac; the protocol keeps the install steps testable
+/// without changing the machine that runs the tests.
 public protocol TestEnvironment: Sendable {
-    /// Human-readable label for the timeline and logs.
-    var displayName: String { get }
+    /// Place a copy of `localURL` at `path` for the installer to read.
+    func copyFile(from localURL: URL, toPath path: String) async throws
 
-    /// What kind of environment this is — used by the UI to render
-    /// affordances (a Tart icon vs the host icon) and by tests to
-    /// branch on capability.
-    var kind: TestEnvironmentKind { get }
-
-    /// Bring the environment up. Implementations should be idempotent:
-    /// calling `prepare()` twice should be a no-op after the first
-    /// success.
-    func prepare() async throws
-
-    /// Copy a local file into the guest at `guestPath`. For host
-    /// environments this is a regular file copy.
-    func copyFile(from localURL: URL, toGuestPath: String) async throws
-
-    /// Run a command inside the guest. `arguments` are passed verbatim;
-    /// the environment is responsible for quoting / shell context.
+    /// Run a command as the current user. `arguments` are passed verbatim.
     func runCommand(_ command: String, arguments: [String]) async throws -> CommandResult
 
-    /// Tear the environment down. Implementations should swallow
-    /// secondary errors — `teardown()` is `async` rather than `throws`
-    /// because there's nothing useful for a caller to do with a failure.
-    func teardown() async
-}
-
-public enum TestEnvironmentKind: String, Sendable, Hashable, Codable, CaseIterable {
-    /// No environment configured — install steps will skip.
-    case none
-    /// Run on the host Mac directly. Opt-in only; clearly unsafe for
-    /// real install testing but useful for smoke testing the pipeline.
-    case host
-    /// Ephemeral Tart VM cloned from a base image, torn down after.
-    case tart
+    /// Run a `/bin/sh` script as administrator. macOS asks the user to
+    /// authenticate; cancelling the prompt returns a failed result.
+    func runAsAdministrator(_ script: String) async throws -> CommandResult
 }
 
 public struct CommandResult: Sendable, Hashable {

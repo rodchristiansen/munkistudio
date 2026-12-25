@@ -2,24 +2,17 @@ import Foundation
 import Synchronization
 import Core
 
-/// `TestEnvironment` that runs against the host Mac directly. Opt-in
-/// only — useful for smoke-testing the pipeline (does a build artifact
-/// land where pkginfo claims, do the commands shell out correctly) but
-/// **not** safe for real install testing because it actually mutates
-/// the host. The Testing pane warns the user before selecting this.
-public actor HostTestEnvironment: TestEnvironment {
-    public let displayName: String = "Host (this Mac)"
-    public let kind: TestEnvironmentKind = .host
-
+/// `TestEnvironment` for this Mac. Installs change the machine, so the
+/// Testing pane confirms each run first. Privileged steps go through the
+/// standard macOS administrator prompt: `sudo` has no terminal to ask on
+/// inside an app.
+public struct HostTestEnvironment: TestEnvironment {
     public init() {}
 
-    public func prepare() async throws {
-        // Nothing to bring up — the host is always available.
-    }
-
-    public func copyFile(from localURL: URL, toGuestPath: String) async throws {
-        let target = URL(fileURLWithPath: toGuestPath)
+    public func copyFile(from localURL: URL, toPath path: String) async throws {
+        let target = URL(fileURLWithPath: path)
         let fm = FileManager.default
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         if fm.fileExists(atPath: target.path) {
             try fm.removeItem(at: target)
         }
@@ -30,13 +23,24 @@ public actor HostTestEnvironment: TestEnvironment {
         try await Self.run(command: command, arguments: arguments)
     }
 
-    public func teardown() async {
-        // No-op. Anything the test wrote stays put — the user opted in.
+    public func runAsAdministrator(_ script: String) async throws -> CommandResult {
+        try await Self.run(command: "/usr/bin/osascript", arguments: Self.administratorArguments(for: script))
+    }
+
+    /// The script travels as an argument to `on run`, so it is never spliced
+    /// into AppleScript source.
+    static func administratorArguments(for script: String) -> [String] {
+        [
+            "-e", "on run argv",
+            "-e", "do shell script (item 1 of argv) with administrator privileges without altering line endings",
+            "-e", "end run",
+            script,
+        ]
     }
 
     static func run(command: String, arguments: [String]) async throws -> CommandResult {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CommandResult, any Error>) in
-            // Off the caller's thread: a long shell-out (`tart pull`) must
+            // Off the caller's thread: a long install must
             // not freeze the UI or park a cooperative-pool thread.
             DispatchQueue.global().async {
                 let task = Process()

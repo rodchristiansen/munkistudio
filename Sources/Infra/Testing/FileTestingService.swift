@@ -292,7 +292,88 @@ public struct FileTestingService: TestingService {
         }
     }
 
-    // MARK: - Phase C steps (env-driven)
+    // MARK: - Install plan
+
+    public func localInstallPlan(
+        for record: PkginfoRecord,
+        in repository: MunkiRepository
+    ) -> LocalInstallPlan? {
+        let pkginfo = record.pkginfo
+        guard let relative = pkginfo.installerItemLocation, !relative.isEmpty,
+              !relative.split(separator: "/").contains("..") else { return nil }
+        let artifact = repository.pkgsURL.appending(path: relative)
+        guard FileManager.default.fileExists(atPath: artifact.path) else { return nil }
+
+        let file = artifact.lastPathComponent
+        let items = pkginfo.itemsToCopy ?? []
+        var installs: [String]
+        switch artifact.pathExtension.lowercased() {
+        case "pkg", "mpkg":
+            installs = ["The package \(file), onto the startup disk"]
+            installs += (pkginfo.installs ?? []).map(\.path)
+        case "dmg":
+            if Self.copiesItems(pkginfo) {
+                installs = items.compactMap { Self.copyTarget(for: $0)?.path }
+                guard !installs.isEmpty else { return nil }
+            } else {
+                installs = ["From \(file): its package, or else every app at its top level, copied to /Applications"]
+                installs += (pkginfo.installs ?? []).map(\.path)
+            }
+        default:
+            return nil
+        }
+
+        var removes: [String] = []
+        switch Self.uninstallPath(for: pkginfo) {
+        case .script:
+            removes = ["Whatever the pkginfo's uninstall_script removes (it runs as administrator)"]
+        case .removePackages:
+            removes = (pkginfo.receipts ?? []).compactMap(\.packageid)
+                .filter { !$0.isEmpty }
+                .map { "The receipt \($0) (its files stay on disk)" }
+        case .removeCopiedItems:
+            removes = items.compactMap { Self.copyTarget(for: $0)?.path }
+        case .unsupported, .notConfigured:
+            break
+        }
+        return LocalInstallPlan(
+            packageName: pkginfo.name,
+            version: pkginfo.version,
+            installs: installs,
+            removes: removes
+        )
+    }
+
+    /// Whether a disk image is installed by copying `items_to_copy[]`.
+    private static func copiesItems(_ pkginfo: Pkginfo) -> Bool {
+        pkginfo.installerType == .copyFromDmg
+            || (pkginfo.installerType == nil && !(pkginfo.itemsToCopy ?? []).isEmpty)
+    }
+
+    /// Quote one word for `/bin/sh`.
+    static func shellQuoted(_ word: String) -> String {
+        "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func shellCommand(_ words: [String]) -> String {
+        words.map(shellQuoted).joined(separator: " ")
+    }
+
+    /// Run several independent commands behind one administrator prompt and
+    /// report which of them succeeded.
+    private static func runEachAsAdministrator(
+        _ commands: [String],
+        environment: any TestEnvironment
+    ) async throws -> (result: CommandResult, succeeded: [Bool]) {
+        let script = commands.enumerated()
+            .map { "if \($1); then echo ok-\($0); fi" }
+            .joined(separator: "\n")
+        let result = try await environment.runAsAdministrator(script)
+        let lines = Set(result.stdout.split(whereSeparator: \.isNewline).map(String.init))
+        return (result, commands.indices.map { result.success && lines.contains("ok-\($0)") })
+    }
+
+    // MARK: - Install and uninstall steps
 
     public func validateInstall(
         _ record: PkginfoRecord,
@@ -337,18 +418,22 @@ public struct FileTestingService: TestingService {
             )
         }
 
-        // Copy into the guest's /tmp under its original filename.
-        let guestPath = "/tmp/\(localURL.lastPathComponent)"
+        // Stage under the user's own temporary directory, under the
+        // artifact's original filename.
+        let staging = FileManager.default.temporaryDirectory
+            .appending(path: "munkistudio-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let stagedPath = staging.appending(path: localURL.lastPathComponent).path
         do {
-            try await environment.copyFile(from: localURL, toGuestPath: guestPath)
-            messages.append("Copied artifact to \(guestPath).")
+            try await environment.copyFile(from: localURL, toPath: stagedPath)
+            messages.append("Staged \(localURL.lastPathComponent).")
         } catch {
             return TestingStepResult(
                 kind: .install,
                 title: "Install",
                 success: false,
                 severity: .error,
-                messages: ["Couldn't copy artifact into \(environment.displayName): \(error.localizedDescription)"],
+                messages: ["Couldn't stage the artifact: \(error.localizedDescription)"],
                 duration: Date().timeIntervalSince(started)
             )
         }
@@ -358,14 +443,14 @@ public struct FileTestingService: TestingService {
             switch ext {
             case "pkg", "mpkg":
                 try await Self.runPkgInstall(
-                    guestPath: guestPath,
+                    path: stagedPath,
                     environment: environment,
                     messages: &messages,
                     severity: &severity
                 )
             case "dmg":
                 try await Self.installFromDmg(
-                    dmgGuestPath: guestPath,
+                    dmgPath: stagedPath,
                     record: record,
                     environment: environment,
                     messages: &messages,
@@ -393,14 +478,13 @@ public struct FileTestingService: TestingService {
     // MARK: - .pkg / .dmg install dispatch
 
     private static func runPkgInstall(
-        guestPath: String,
+        path: String,
         environment: any TestEnvironment,
         messages: inout [String],
         severity: inout TestingStepResult.Severity
     ) async throws {
-        let result = try await environment.runCommand(
-            "/usr/bin/sudo",
-            arguments: ["/usr/sbin/installer", "-pkg", guestPath, "-target", "/"]
+        let result = try await environment.runAsAdministrator(
+            shellCommand(["/usr/sbin/installer", "-pkg", path, "-target", "/"])
         )
         messages.append("installer exited \(result.exitCode).")
         let tail = Self.tail(of: result.stdout, lines: 6)
@@ -412,7 +496,7 @@ public struct FileTestingService: TestingService {
         }
     }
 
-    /// Install a `.dmg` payload in the guest. Mounts the image, dispatches
+    /// Install a `.dmg` payload. Mounts the image, dispatches
     /// to one of three flavors (inner `.pkg`, `copy_from_dmg`, or implicit
     /// drag-from-dmg), then always detaches the volume.
     ///
@@ -422,7 +506,7 @@ public struct FileTestingService: TestingService {
     /// skips the checksum step (the artifact-validation step already
     /// caught corruption).
     private static func installFromDmg(
-        dmgGuestPath: String,
+        dmgPath: String,
         record: PkginfoRecord,
         environment: any TestEnvironment,
         messages: inout [String],
@@ -430,9 +514,9 @@ public struct FileTestingService: TestingService {
     ) async throws {
         let mountPoint = "/tmp/munki-dmg-\(UUID().uuidString.prefix(8))"
         let attach = try await environment.runCommand(
-            "/usr/bin/sudo",
+            "/usr/bin/hdiutil",
             arguments: [
-                "/usr/bin/hdiutil", "attach", dmgGuestPath,
+                "attach", dmgPath,
                 "-mountpoint", mountPoint,
                 "-nobrowse", "-noverify", "-readonly"
             ]
@@ -447,22 +531,21 @@ public struct FileTestingService: TestingService {
         messages.append("Mounted dmg at \(mountPoint).")
 
         // Always detach, even when the install branch throws — leaking a
-        // mount would block subsequent runs on the same VM.
+        // mount would leave the image attached on this Mac.
         defer {
             Task.detached {
                 _ = try? await environment.runCommand(
-                    "/usr/bin/sudo",
-                    arguments: ["/usr/bin/hdiutil", "detach", "-force", mountPoint]
+                    "/usr/bin/hdiutil",
+                    arguments: ["detach", "-force", mountPoint]
                 )
             }
         }
 
         // Flavor dispatch — explicit installer_type wins, then items_to_copy,
         // then inner .pkg auto-detect, then implicit drag-from-dmg.
-        let installerType = record.pkginfo.installerType
         let items = record.pkginfo.itemsToCopy ?? []
 
-        if installerType == .copyFromDmg || (installerType == nil && !items.isEmpty) {
+        if Self.copiesItems(record.pkginfo) {
             try await Self.runCopyFromDmg(
                 items: items,
                 mountPoint: mountPoint,
@@ -477,7 +560,7 @@ public struct FileTestingService: TestingService {
         if let innerPkg = try await Self.findInnerPkg(at: mountPoint, environment: environment) {
             messages.append("Found inner pkg: \(innerPkg).")
             try await Self.runPkgInstall(
-                guestPath: innerPkg,
+                path: innerPkg,
                 environment: environment,
                 messages: &messages,
                 severity: &severity
@@ -494,28 +577,28 @@ public struct FileTestingService: TestingService {
             messages.append("Couldn't find an installer in the dmg — no inner .pkg, no .app bundles at the root, and no items_to_copy[] in the pkginfo.")
             return
         }
-        for app in apps {
-            let src = "\(mountPoint)/\(app)"
-            let dst = "/Applications/\(app)"
-            // `ditto`, not `cp -R`: on a reused VM the app may already
-            // exist, and `cp -R` would nest the new copy inside it.
-            let cp = try await environment.runCommand(
-                "/usr/bin/sudo",
-                arguments: ["/usr/bin/ditto", src, dst]
-            )
-            if cp.success {
+        // `ditto`, not `cp -R`: the app may already exist, and `cp -R`
+        // would nest the new copy inside it.
+        let outcome = try await Self.runEachAsAdministrator(
+            apps.map { shellCommand(["/usr/bin/ditto", "\(mountPoint)/\($0)", "/Applications/\($0)"]) },
+            environment: environment
+        )
+        for (app, copied) in zip(apps, outcome.succeeded) {
+            if copied {
                 messages.append("Copied \(app) to /Applications/.")
             } else {
                 severity = .error
-                messages.append("cp \(app) failed (exit \(cp.exitCode)).")
-                let errTail = Self.tail(of: cp.stderr, lines: 2)
-                if !errTail.isEmpty { messages.append(errTail) }
+                messages.append("Copying \(app) failed.")
             }
+        }
+        if !outcome.succeeded.allSatisfy({ $0 }) {
+            let errTail = Self.tail(of: outcome.result.stderr, lines: 4)
+            if !errTail.isEmpty { messages.append(errTail) }
         }
     }
 
     /// Run a `copy_from_dmg` install: for each `items_to_copy[]` entry,
-    /// `cp -R <mount>/<source_item> <destination_path>/<destination_item>`.
+    /// `ditto <mount>/<source_item> <destination_path>/<destination_item>`.
     /// Permission fields (`user`, `group`, `mode`) are applied with chown /
     /// chmod after the copy when present.
     private static func runCopyFromDmg(
@@ -530,53 +613,48 @@ public struct FileTestingService: TestingService {
             messages.append("copy_from_dmg requested but items_to_copy[] is empty.")
             return
         }
+        var commands: [String] = []
+        var planned: [(source: String, path: String)] = []
         for item in items {
             guard let target = copyTarget(for: item) else {
                 severity = .error
                 messages.append(unsafeItemMessage(item))
                 continue
             }
-            let src = "\(mountPoint)/\(item.sourceItem)"
-            let destPath = target.directory
-            let dst = target.path
-
             // mkdir -p the destination parent so /usr/local/bin etc. land
-            // even when the guest doesn't already have them.
-            _ = try await environment.runCommand(
-                "/usr/bin/sudo",
-                arguments: ["/bin/mkdir", "-p", destPath]
-            )
-            let cp = try await environment.runCommand(
-                "/usr/bin/sudo",
-                arguments: ["/usr/bin/ditto", src, dst]
-            )
-            if cp.success {
-                messages.append("Copied \(item.sourceItem) to \(dst).")
-            } else {
-                severity = .error
-                messages.append("cp \(item.sourceItem) failed (exit \(cp.exitCode)).")
-                let errTail = Self.tail(of: cp.stderr, lines: 2)
-                if !errTail.isEmpty { messages.append(errTail) }
-                continue
-            }
+            // even when it isn't there yet.
+            var steps = [
+                shellCommand(["/bin/mkdir", "-p", target.directory]),
+                shellCommand(["/usr/bin/ditto", "\(mountPoint)/\(item.sourceItem)", target.path]),
+            ]
             if let user = item.user, !user.isEmpty {
                 let owner = item.group.map { "\(user):\($0)" } ?? user
-                _ = try await environment.runCommand(
-                    "/usr/bin/sudo",
-                    arguments: ["/usr/sbin/chown", "-R", owner, dst]
-                )
+                steps.append(shellCommand(["/usr/sbin/chown", "-R", owner, target.path]))
             }
             if let mode = item.mode, !mode.isEmpty {
-                _ = try await environment.runCommand(
-                    "/usr/bin/sudo",
-                    arguments: ["/bin/chmod", "-R", mode, dst]
-                )
+                steps.append(shellCommand(["/bin/chmod", "-R", mode, target.path]))
             }
+            commands.append(steps.joined(separator: " && "))
+            planned.append((item.sourceItem, target.path))
+        }
+        guard !commands.isEmpty else { return }
+        let outcome = try await runEachAsAdministrator(commands, environment: environment)
+        for (entry, copied) in zip(planned, outcome.succeeded) {
+            if copied {
+                messages.append("Copied \(entry.source) to \(entry.path).")
+            } else {
+                severity = .error
+                messages.append("Copying \(entry.source) failed.")
+            }
+        }
+        if !outcome.succeeded.allSatisfy({ $0 }) {
+            let errTail = Self.tail(of: outcome.result.stderr, lines: 4)
+            if !errTail.isEmpty { messages.append(errTail) }
         }
     }
 
     /// Look for a single `.pkg` (flat file or bundle) at the root of the
-    /// mounted dmg. Returns its absolute path in the guest, or nil. When
+    /// mounted dmg. Returns its absolute path, or nil. When
     /// multiple .pkg files are present we don't pick — that's a pkginfo
     /// authoring decision (`package_path`) we don't replicate in v1.
     private static func findInnerPkg(
@@ -674,7 +752,7 @@ public struct FileTestingService: TestingService {
         var result: InstallsCheckResult
     }
 
-    /// Verify one ``InstallsItem`` against the guest. Defaults to a path
+    /// Verify one ``InstallsItem`` against this Mac. Defaults to a path
     /// existence check; for `application` / `bundle` types we also
     /// compare CFBundleIdentifier / CFBundleShortVersionString when the
     /// pkginfo provides them — that's the bar Munki actually uses to
@@ -705,7 +783,7 @@ public struct FileTestingService: TestingService {
         }
 
         // For app/bundle paths, read Info.plist via `defaults read` so we
-        // don't depend on Spotlight indexing inside an ephemeral guest.
+        // don't depend on Spotlight having indexed it yet.
         let plistPath = "\(path)/Contents/Info"
         var detail: [String] = []
         var status: InstallsCheckResult = .pass
@@ -741,7 +819,7 @@ public struct FileTestingService: TestingService {
         )
     }
 
-    /// Read one key from a guest plist via `defaults read`. Returns the
+    /// Read one key from a plist via `defaults read`. Returns the
     /// trimmed value on success, `nil` on failure.
     private static func readDefault(
         _ plistPath: String,
@@ -763,19 +841,10 @@ public struct FileTestingService: TestingService {
     ) async -> TestingStepResult {
         let started = Date()
         let pkginfo = record.pkginfo
-        let method = (pkginfo.uninstallMethod ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         let script = pkginfo.uninstallScript ?? ""
 
-        // Decide which path to run. Explicit uninstall_method wins; else
-        // a present uninstall_script implies uninstall_script.
-        let effectiveMethod: UninstallPath
-        if method == "uninstall_script" || (method.isEmpty && !script.isEmpty) {
-            effectiveMethod = .script
-        } else if method == "removepackages" {
-            effectiveMethod = .removePackages
-        } else if method == "remove_copied_items" {
-            effectiveMethod = .removeCopiedItems
-        } else if method.isEmpty && script.isEmpty {
+        switch Self.uninstallPath(for: pkginfo) {
+        case .notConfigured:
             return TestingStepResult(
                 kind: .uninstall,
                 title: "Uninstall",
@@ -784,7 +853,7 @@ public struct FileTestingService: TestingService {
                 messages: ["No uninstall method or uninstall_script configured."],
                 duration: Date().timeIntervalSince(started)
             )
-        } else {
+        case .unsupported(let method):
             return TestingStepResult(
                 kind: .uninstall,
                 title: "Uninstall",
@@ -793,9 +862,6 @@ public struct FileTestingService: TestingService {
                 messages: ["uninstall_method='\(method)' isn't implemented yet — supported: uninstall_script, removepackages, remove_copied_items."],
                 duration: Date().timeIntervalSince(started)
             )
-        }
-
-        switch effectiveMethod {
         case .script:
             return await runScriptUninstall(
                 body: script,
@@ -821,6 +887,22 @@ public struct FileTestingService: TestingService {
         case script
         case removePackages
         case removeCopiedItems
+        case unsupported(String)
+        case notConfigured
+    }
+
+    /// Explicit `uninstall_method` wins; else a present `uninstall_script`
+    /// implies it.
+    private static func uninstallPath(for pkginfo: Pkginfo) -> UninstallPath {
+        let method = (pkginfo.uninstallMethod ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        let hasScript = !(pkginfo.uninstallScript ?? "").isEmpty
+        switch method {
+        case "uninstall_script": return .script
+        case "removepackages": return .removePackages
+        case "remove_copied_items": return .removeCopiedItems
+        case "": return hasScript ? .script : .notConfigured
+        default: return .unsupported(method)
+        }
     }
 
     private func runScriptUninstall(
@@ -828,18 +910,11 @@ public struct FileTestingService: TestingService {
         environment: any TestEnvironment,
         startedAt: Date
     ) async -> TestingStepResult {
-        let guestScript = "/tmp/munkistudio-uninstall-\(UUID().uuidString.prefix(8)).sh"
         var messages: [String] = []
         var severity: TestingStepResult.Severity = .success
 
         do {
-            try await Self.writeRemoteScript(body, toGuestPath: guestScript, via: environment)
-            // Run the script itself so its shebang picks the interpreter,
-            // as Munki does; `sh` is only the fallback without one.
-            let result = try await environment.runCommand(
-                "/usr/bin/sudo",
-                arguments: body.hasPrefix("#!") ? [guestScript] : ["/bin/sh", guestScript]
-            )
+            let result = try await environment.runAsAdministrator(Self.uninstallWrapper(for: body))
             messages.append("uninstall_script exited \(result.exitCode).")
             let tail = Self.tail(of: result.stdout, lines: 6)
             if !tail.isEmpty { messages.append(tail) }
@@ -888,22 +963,22 @@ public struct FileTestingService: TestingService {
         var messages: [String] = []
         var severity: TestingStepResult.Severity = .success
 
-        for id in ids {
-            do {
-                let result = try await environment.runCommand(
-                    "/usr/bin/sudo",
-                    arguments: ["/usr/sbin/pkgutil", "--forget", id]
-                )
-                if result.success {
+        do {
+            let outcome = try await Self.runEachAsAdministrator(
+                ids.map { Self.shellCommand(["/usr/sbin/pkgutil", "--forget", $0]) },
+                environment: environment
+            )
+            for (id, forgotten) in zip(ids, outcome.succeeded) {
+                if forgotten {
                     messages.append("pass pkgutil --forget \(id)")
                 } else {
-                    messages.append("fail pkgutil --forget \(id) - exit \(result.exitCode)")
-                    severity = max(severity, .error)
+                    messages.append("fail pkgutil --forget \(id)")
+                    severity = .error
                 }
-            } catch {
-                messages.append("fail pkgutil --forget \(id) - \(error.localizedDescription)")
-                severity = max(severity, .error)
             }
+        } catch {
+            severity = .error
+            messages.append("Uninstall failed: \(error.localizedDescription)")
         }
 
         messages.insert("\(ids.count) receipt\(ids.count == 1 ? "" : "s") to forget.", at: 0)
@@ -920,7 +995,7 @@ public struct FileTestingService: TestingService {
     /// `uninstall_method: remove_copied_items` — mirrors what the install
     /// step did for `copy_from_dmg`: walk `items_to_copy[]` and `rm -rf`
     /// each destination. Source paths are ignored (they live inside the
-    /// dmg, not on the guest); only destination_path + destination_item
+    /// dmg, not on this Mac); only destination_path + destination_item
     /// (or the source basename) matter.
     private func runRemoveCopiedItemsUninstall(
         items: [ItemToCopy],
@@ -941,26 +1016,32 @@ public struct FileTestingService: TestingService {
         var messages: [String] = []
         var severity: TestingStepResult.Severity = .success
 
+        var targets: [String] = []
         for item in items {
             guard let target = Self.copyTarget(for: item)?.path else {
                 messages.append(Self.unsafeItemMessage(item))
-                severity = max(severity, .error)
+                severity = .error
                 continue
             }
+            targets.append(target)
+        }
+        if !targets.isEmpty {
             do {
-                let result = try await environment.runCommand(
-                    "/usr/bin/sudo",
-                    arguments: ["/bin/rm", "-rf", target]
+                let outcome = try await Self.runEachAsAdministrator(
+                    targets.map { Self.shellCommand(["/bin/rm", "-rf", $0]) },
+                    environment: environment
                 )
-                if result.success {
-                    messages.append("pass rm -rf \(target)")
-                } else {
-                    messages.append("fail rm -rf \(target) - exit \(result.exitCode)")
-                    severity = max(severity, .error)
+                for (target, removed) in zip(targets, outcome.succeeded) {
+                    if removed {
+                        messages.append("pass rm -rf \(target)")
+                    } else {
+                        messages.append("fail rm -rf \(target)")
+                        severity = .error
+                    }
                 }
             } catch {
-                messages.append("fail rm -rf \(target) - \(error.localizedDescription)")
-                severity = max(severity, .error)
+                messages.append("Uninstall failed: \(error.localizedDescription)")
+                severity = .error
             }
         }
 
@@ -1013,20 +1094,19 @@ public struct FileTestingService: TestingService {
             + "'\(item.destinationPath ?? "/Applications")' / '\(item.destinationItem ?? "")'."
     }
 
-    /// Drop a script body into the guest via a temp file on the host
-    /// (most env backends only know how to copy files, not stream
-    /// stdin), then `scp` / copy it across.
-    private static func writeRemoteScript(
-        _ body: String,
-        toGuestPath: String,
-        via environment: any TestEnvironment
-    ) async throws {
-        let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appending(path: "munkistudio-script-\(UUID().uuidString).sh")
-        try body.data(using: .utf8)?.write(to: tempURL, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        try await environment.copyFile(from: tempURL, toGuestPath: toGuestPath)
-        _ = try? await environment.runCommand("/bin/chmod", arguments: ["+x", toGuestPath])
+    /// The script is written by the privileged shell into a directory only
+    /// root can write, so nothing can swap it between the prompt and the run.
+    /// Its shebang picks the interpreter, as in Munki; `sh` is the fallback.
+    static func uninstallWrapper(for body: String) -> String {
+        let encoded = Data(body.utf8).base64EncodedString()
+        let run = body.hasPrefix("#!") ? "\"$d/uninstall\"" : "/bin/sh \"$d/uninstall\""
+        return """
+        d=$(/usr/bin/mktemp -d /private/tmp/munkistudio.XXXXXXXX) || exit 1
+        trap '/bin/rm -rf "$d"' EXIT
+        printf %s \(shellQuoted(encoded)) | /usr/bin/base64 -D > "$d/uninstall" || exit 1
+        /bin/chmod 700 "$d/uninstall"
+        \(run)
+        """
     }
 
     /// Trim a multi-line string to the last N lines, prefixed with an
