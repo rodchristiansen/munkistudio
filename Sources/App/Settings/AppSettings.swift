@@ -87,6 +87,25 @@ final class AppSettings {
         didSet { defaults.set(profilesDirectoryPath, forKey: Key.profilesDirectoryPath) }
     }
 
+    /// Show the Testing tab. Off by default — opt-in from Settings →
+    /// Features. Phase A surface is schema validation + a repo-local
+    /// checklist; it can also install on this Mac.
+    var enableTestingTab: Bool {
+        didSet { defaults.set(enableTestingTab, forKey: Key.enableTestingTab) }
+    }
+
+    /// Display name attributed to checklist updates ("last tested by …").
+    /// Empty = derive from the local user account at write time.
+    var testerName: String {
+        didSet { defaults.set(testerName, forKey: Key.testerName) }
+    }
+
+    /// Whether Validate also installs and uninstalls the package on this
+    /// Mac. Off by default; each run is confirmed first.
+    var testingInstallsOnThisMac: Bool {
+        didSet { defaults.set(testingInstallsOnThisMac, forKey: Key.testingInstallsOnThisMac) }
+    }
+
     let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -113,6 +132,12 @@ final class AppSettings {
             defaults.bool(forKey: Key.enableProfilesTab)
         self.profilesDirectoryPath =
             defaults.string(forKey: Key.profilesDirectoryPath) ?? ""
+        self.enableTestingTab =
+            defaults.bool(forKey: Key.enableTestingTab)
+        self.testerName =
+            defaults.string(forKey: Key.testerName) ?? ""
+        self.testingInstallsOnThisMac =
+            defaults.bool(forKey: Key.testingInstallsOnThisMac)
     }
 
     /// Forget every stored preference and return to the values a fresh
@@ -132,6 +157,9 @@ final class AppSettings {
         promoterHiddenCatalogs = ""
         enableProfilesTab = false
         profilesDirectoryPath = ""
+        enableTestingTab = false
+        testerName = ""
+        testingInstallsOnThisMac = false
     }
 
     /// Every defaults key this type owns. Kept next to ``Key`` so a new
@@ -149,6 +177,9 @@ final class AppSettings {
         Key.promoterHiddenCatalogs,
         Key.enableProfilesTab,
         Key.profilesDirectoryPath,
+        Key.enableTestingTab,
+        Key.testerName,
+        Key.testingInstallsOnThisMac,
     ]
 
     private enum Key {
@@ -163,5 +194,8 @@ final class AppSettings {
         static let promoterHiddenCatalogs = "MunkiStudio.settings.promoterHiddenCatalogs"
         static let enableProfilesTab = "MunkiStudio.settings.enableProfilesTab"
         static let profilesDirectoryPath = "MunkiStudio.settings.profilesDirectoryPath"
+        static let enableTestingTab = "MunkiStudio.settings.enableTestingTab"
+        static let testerName = "MunkiStudio.settings.testerName"
+        static let testingInstallsOnThisMac = "MunkiStudio.settings.testingInstallsOnThisMac"
     }
 }

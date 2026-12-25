@@ -1,9 +1,17 @@
 import SwiftUI
 import Core
+import Infra
 
-/// Content of the Preferences window (Cmd-,). A `TabView` so each future
-/// feature can contribute its own pane without restructuring this view.
+/// Content of the Preferences window (Cmd-,). Each feature gets its
+/// own tab so settings stay grouped with what they actually affect.
+/// Every pane shares ``Self/paneMinHeight`` so the window doesn't
+/// jump around when switching between short tabs (General, Git) and
+/// tall ones (Testing) — width is fixed too.
 struct SettingsView: View {
+    /// Height matches the tallest pane (Testing) so the window stays
+    /// the same size across tabs.
+    static let paneMinHeight: CGFloat = 520
+
     var body: some View {
         // One tab per feature, matching Git and Build. "Features" used to
         // bundle Promoter and Profiles together while those two got their
@@ -19,10 +27,12 @@ struct SettingsView: View {
                 .tabItem { Label("Promoter", systemImage: "arrow.up.forward.square") }
             ProfilesSettingsView()
                 .tabItem { Label("Profiles", systemImage: "doc.badge.gearshape") }
+            TestingSettingsView()
+                .tabItem { Label("Testing", systemImage: "checkmark.seal") }
             AboutSettingsView()
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 520)
+        .frame(width: 560)
     }
 }
 
@@ -53,7 +63,7 @@ private struct PromoterSettingsView: View {
         }
         .formStyle(.grouped)
         .scenePadding()
-        .frame(minHeight: 260)
+        .frame(minHeight: SettingsView.paneMinHeight)
     }
 }
 
@@ -81,7 +91,36 @@ private struct ProfilesSettingsView: View {
         }
         .formStyle(.grouped)
         .scenePadding()
-        .frame(minHeight: 260)
+        .frame(minHeight: SettingsView.paneMinHeight)
+    }
+}
+
+// MARK: - Testing
+
+private struct TestingSettingsView: View {
+    @Environment(AppSettings.self) private var settings
+
+    var body: some View {
+        @Bindable var settings = settings
+        Form {
+            Section {
+                Toggle("Enable Testing tab", isOn: $settings.enableTestingTab)
+                TextField("Your name", text: $settings.testerName,
+                          prompt: Text("Attributed to checklist updates"))
+                    .disabled(!settings.enableTestingTab)
+                Toggle("Install and uninstall on this Mac", isOn: $settings.testingInstallsOnThisMac)
+                    .disabled(!settings.enableTestingTab)
+            } header: {
+                Text("Testing")
+            } footer: {
+                Text("Validate checks the pkginfo and its installer. With installing on, it also installs the package on this Mac, verifies installs[] and runs the uninstall. It lists what will change and asks before each run. Validate all never installs.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .scenePadding()
+        .frame(minHeight: SettingsView.paneMinHeight)
     }
 }
 
@@ -153,7 +192,7 @@ private struct BuildSettingsView: View {
         }
         .formStyle(.grouped)
         .scenePadding()
-        .frame(minHeight: 360)
+        .frame(minHeight: SettingsView.paneMinHeight)
         .task(id: settings.munkipkgExecutablePath) {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
@@ -224,7 +263,7 @@ private struct GeneralSettingsView: View {
         }
         .formStyle(.grouped)
         .scenePadding()
-        .frame(minHeight: 260)
+        .frame(minHeight: SettingsView.paneMinHeight)
         .confirmationDialog(
             "Reset all MunkiStudio settings?",
             isPresented: $confirmingReset,
@@ -283,7 +322,7 @@ private struct GitSettingsView: View {
         }
         .formStyle(.grouped)
         .scenePadding()
-        .frame(minHeight: 160)
+        .frame(minHeight: SettingsView.paneMinHeight)
     }
 }
 
